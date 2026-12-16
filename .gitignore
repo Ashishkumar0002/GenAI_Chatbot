@@ -1,0 +1,14 @@
+# Secrets
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+# Private local data
+data/
+*.db
+*.sqlite3
+*.log
+# Python
+.venv/
+__pycache__/
+.pytest_cache/

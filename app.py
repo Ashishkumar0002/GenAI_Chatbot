@@ -1,0 +1,110 @@
+"""Entry point: streamlit run app.py"""
+import base64
+import logging
+
+import streamlit as st
+
+from components.sidebar import sidebar
+from core.models import friendly_error, stream_chat
+from database import db
+from security.validation import clean_message, safe_markdown
+from services.chat_service import build_messages
+from services.code_executor import run_code
+from services.web_search import search
+
+
+def show(message: dict) -> None:
+    with st.chat_message(message["role"]):
+        st.markdown(safe_markdown(message["content"]))
+        for i, source in enumerate(message["sources"], 1):
+            st.markdown(f"{i}. [{source['title']}](<{source['url']}>)")
+        if message["role"] == "assistant":
+            with st.expander("Copy response"):
+                st.code(message["content"], language="markdown")
+
+
+def code_page(timeout: int) -> None:
+    st.subheader("Python interpreter")
+    code = st.text_area("Code", "print(2 + 2)", height=250, max_chars=20000)
+    if st.button("Run", type="primary"):
+        with st.spinner("Running in the sandbox..."):
+            result = run_code(code, timeout)
+        (st.success if result["ok"] else st.error)("Done" if result["ok"] else "Failed")
+        st.code(result["output"] or "(no output)")
+        for image in result["images"]:
+            st.image(base64.b64decode(image))
+
+
+def chat_page(cfg: dict) -> None:
+    cid = st.session_state.get("cid")
+    history = db.get_messages(cid) if cid else []
+    for message in history:
+        show(message)
+    typed = st.chat_input("Send a message")
+    if not history:
+        st.title("GenAI Chat")
+        st.write("Chat with local or hosted models, with optional web search.")
+        for idea in ("Explain Python decorators", "Plan a study week"):
+            if st.button(idea):
+                typed = idea
+    if not typed:
+        return
+    try:
+        prompt = clean_message(typed)
+    except ValueError as error:
+        st.warning(str(error))
+        return
+    if not cfg["model"]:
+        st.warning("Choose a model in Model settings first.")
+        return
+    if not cid:
+        cid = st.session_state.cid = db.create_chat(prompt)
+    db.add_message(cid, "user", prompt)
+    show({"role": "user", "content": prompt, "sources": []})
+
+    sources = []
+    if cfg["search"]:
+        try:
+            with st.spinner("Searching the web..."):
+                sources = search(prompt, cfg["search_key"], cfg["results"])
+        except Exception as error:
+            logging.warning("Search failed: %s", type(error).__name__)
+            st.warning("Web search failed. Answering without it.")
+
+    text, failed = "", False
+    with st.chat_message("assistant"):
+        box = st.empty()
+        try:
+            messages = build_messages(db.get_messages(cid, 20), sources)
+            with st.spinner("Generating..."):
+                for piece in stream_chat(cfg, messages):
+                    text += piece
+                    box.markdown(safe_markdown(text))
+        except Exception as error:
+            logging.warning("Model failed: %s", type(error).__name__)
+            failed = True
+            st.error(friendly_error(error))
+        finally:
+            # Also keeps a partial answer if you press Stop.
+            if text:
+                db.add_message(cid, "assistant", text, sources)
+    if not failed:
+        st.rerun()
+
+
+def main() -> None:
+    st.set_page_config(page_title="GenAI Chat", page_icon="💬")
+    st.session_state.setdefault("cid", None)
+    try:
+        cfg = sidebar()
+        if cfg["mode"] == "Chat":
+            chat_page(cfg)
+        else:
+            code_page(cfg["timeout"])
+    except Exception as error:
+        logging.error("Unexpected: %s", type(error).__name__)
+        st.error("Something went wrong. Check the database folder and restart.")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,13 @@
+[server]
+# Listen on this computer only, not the whole network.
+address = "localhost"
+
+[client]
+# Never show stack traces or internal paths in the browser.
+showErrorDetails = "none"
+
+[browser]
+gatherUsageStats = false
+
+[theme]
+base = "dark"
