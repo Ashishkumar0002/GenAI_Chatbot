@@ -2,6 +2,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -13,7 +14,7 @@ from security import provider_urls as pu
 class Isolation(unittest.TestCase):
     def test_owner_scope_and_legacy_untouched(self):
         with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, {"GENAI_DB": str(Path(d)/"test.db")}):
-            with sqlite3.connect(os.environ["GENAI_DB"]) as conn:
+            with closing(sqlite3.connect(os.environ["GENAI_DB"])) as conn, conn:
                 conn.execute("CREATE TABLE chats(id INTEGER PRIMARY KEY, title TEXT)")
                 conn.execute("INSERT INTO chats VALUES(1,'legacy')")
             a=db.provision_user("Alice", "dummy password A")
@@ -38,7 +39,7 @@ class Isolation(unittest.TestCase):
             db.delete_all(b)
             self.assertEqual(db.list_chats(b), [])
             self.assertEqual(db.list_chats(a), [(ac,"private A")])
-            with sqlite3.connect(os.environ["GENAI_DB"]) as conn:
+            with closing(sqlite3.connect(os.environ["GENAI_DB"])) as conn, conn:
                 self.assertEqual(conn.execute("SELECT title FROM chats").fetchall(), [("legacy",)])
                 self.assertNotEqual(conn.execute("SELECT password_hash FROM accounts LIMIT 1").fetchone()[0],"dummy password A")
             with self.assertRaises(PermissionError):
