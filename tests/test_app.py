@@ -75,3 +75,46 @@ def test_runner_reports_errors():
     done = subprocess.run([sys.executable, "sandbox/runner.py"], input="1/0",
                           capture_output=True, text=True, check=True)
     assert "ZeroDivisionError" in json.loads(done.stdout)["output"]
+
+
+def test_two_ui_sessions_isolated(url):
+    alice = db.provision_user("alice", "local test password A")
+    bob = db.provision_user("bob", "local test password B")
+    apath = str(Path(__file__).resolve().parents[1] / "app.py")
+    def login(name, password):
+        app = AppTest.from_file(apath, default_timeout=20).run()
+        assert not app.chat_input
+        app.text_input[0].set_value(name)
+        app.text_input[1].set_value(password)
+        app.button[0].click().run()
+        assert not app.exception
+        return app
+    a = login("alice", "local test password A")
+    a.chat_input[0].set_value("alice private note").run()
+    assert not a.exception
+    aid = db.list_chats(alice)[0][0]
+    b = login("bob", "local test password B")
+    assert not any(i.label == "alice private note" for i in b.button)
+    b.chat_input[0].set_value("bob private note").run()
+    assert not b.exception
+    assert len(db.list_chats(bob)) == 1
+    assert db.get_messages(bob, aid) == []
+    assert not any(i.label == "alice private note" for i in b.button)
+    next(i for i in b.button if i.label == "Sign out").click().run()
+    assert not b.chat_input
+    assert db.list_chats(alice) == [(aid, "alice private note")]
+
+
+def test_blocked_model_entry_points(url, monkeypatch):
+    monkeypatch.setenv("GENAI_MODE", "hosted")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://example.com/v1")
+    monkeypatch.setattr(pu.socket, "getaddrinfo", lambda *a, **kw: [(2,1,6,"",("127.0.0.1",443))])
+    cfg = {"provider":"OpenAI-compatible","url":"https://example.com/v1",
+           "model":"dummy","key":"dummy","temperature":0.5,"max_tokens":64}
+    calls = []
+    monkeypatch.setattr(pu.httpx, "HTTPTransport", lambda **kw: calls.append(kw))
+    with pytest.raises(ValueError):
+        list_ollama_models(url)
+    with pytest.raises(ValueError):
+        list(stream_chat(cfg, []))
+    assert not calls
