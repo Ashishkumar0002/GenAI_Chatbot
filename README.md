@@ -15,11 +15,11 @@ Windows PowerShell:
     pip install -r requirements.txt
     copy .env.example .env
 
-Then: `streamlit run app.py`. Tests: `python -m pytest`.
+First run `python create_user.py` privately in the terminal for each authorized user. Then `streamlit run app.py --server.address 127.0.0.1` and sign in. Tests: `python -m pytest`.
 
 ## Models
 - Ollama: install from https://ollama.com, then `ollama pull llama3.2`.
-- Hosted: choose OpenAI-compatible and set base URL, key and model name.
+- Hosted: choose OpenAI-compatible; the operator sets OPENAI_BASE_URL in the local environment; users select keys and model names.
   - OpenAI `https://api.openai.com/v1`
   - Gemini `https://generativelanguage.googleapis.com/v1beta/openai/`
   - Groq `https://api.groq.com/openai/v1`
@@ -37,5 +37,6 @@ Run the app on your computer, not in a container.
 - Chats are stored unencrypted in `data/chat.db`.
 - Hosted models receive your prompts and recent history; Tavily receives your
   question. Their privacy policies apply.
-- The app has no login. Keep it on localhost.
+- Every chat operation is owner-scoped after login. Legacy chats remain untouched and inaccessible; no automatic migration. Data remains unencrypted at rest. Keep this prototype on localhost; do not expose it as a public service without a separate production authentication/network security review.
+- Provider URLs are exact operator-configured values (OLLAMA_BASE_URL and OPENAI_BASE_URL). Hosted mode (default) enforces HTTPS and public IPs, rejects redirects and disables ambient proxies. Set GENAI_MODE=local only on a local installation to permit the explicit loopback Ollama URL. No arbitrary URL input is accepted. Remote URLs require publicly resolvable addresses and normal TLS verification. Configure the exact provider base path; keep it pinned to the expected service. The app does not support proxy routing.
 - Containers reduce risk but are not a perfect boundary. Keep Docker updated.

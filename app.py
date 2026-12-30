@@ -35,9 +35,9 @@ def code_page(timeout: int) -> None:
             st.image(base64.b64decode(image))
 
 
-def chat_page(cfg: dict) -> None:
+def chat_page(cfg: dict, owner: int) -> None:
     cid = st.session_state.get("cid")
-    history = db.get_messages(cid) if cid else []
+    history = db.get_messages(owner, cid) if cid else []
     for message in history:
         show(message)
     typed = st.chat_input("Send a message")
@@ -58,8 +58,8 @@ def chat_page(cfg: dict) -> None:
         st.warning("Choose a model in Model settings first.")
         return
     if not cid:
-        cid = st.session_state.cid = db.create_chat(prompt)
-    db.add_message(cid, "user", prompt)
+        cid = st.session_state.cid = db.create_chat(owner, prompt)
+    db.add_message(owner, cid, "user", prompt)
     show({"role": "user", "content": prompt, "sources": []})
 
     sources = []
@@ -75,7 +75,7 @@ def chat_page(cfg: dict) -> None:
     with st.chat_message("assistant"):
         box = st.empty()
         try:
-            messages = build_messages(db.get_messages(cid, 20), sources)
+            messages = build_messages(db.get_messages(owner, cid, 20), sources)
             with st.spinner("Generating..."):
                 for piece in stream_chat(cfg, messages):
                     text += piece
@@ -87,7 +87,7 @@ def chat_page(cfg: dict) -> None:
         finally:
             # Also keeps a partial answer if you press Stop.
             if text:
-                db.add_message(cid, "assistant", text, sources)
+                db.add_message(owner, cid, "assistant", text, sources)
     if not failed:
         st.rerun()
 
@@ -95,10 +95,27 @@ def chat_page(cfg: dict) -> None:
 def main() -> None:
     st.set_page_config(page_title="GenAI Chat", page_icon="💬")
     st.session_state.setdefault("cid", None)
+    owner = st.session_state.get("owner_id")
+    if not owner:
+        st.title("GenAI Chat login")
+        with st.form("login", clear_on_submit=True):
+            username = st.text_input("Username")
+            password = st.text_input("Password", type="password")
+            if st.form_submit_button("Sign in"):
+                owner = db.authenticate(username, password)
+                if owner:
+                    st.session_state.clear()
+                    st.session_state.owner_id = owner
+                    st.rerun()
+                st.error("Invalid username or password.")
+        return
+    if st.sidebar.button("Sign out"):
+        st.session_state.clear()
+        st.rerun()
     try:
-        cfg = sidebar()
+        cfg = sidebar(owner)
         if cfg["mode"] == "Chat":
-            chat_page(cfg)
+            chat_page(cfg, owner)
         else:
             code_page(cfg["timeout"])
     except Exception as error:
