@@ -1,5 +1,8 @@
-"""SQLite storage. Values always go in as ? parameters (no SQL injection)."""
+"""Owner-scoped SQLite storage; legacy tables are never queried or modified."""
+import hashlib
+import hmac
 import json
+import secrets
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -7,11 +10,18 @@ from pathlib import Path
 import config
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS chats(id INTEGER PRIMARY KEY, title TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY,
-  chat_id INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
-  role TEXT, content TEXT, sources TEXT);
-CREATE INDEX IF NOT EXISTS by_chat ON messages(chat_id, id);
+CREATE TABLE IF NOT EXISTS accounts(
+ id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, salt TEXT NOT NULL,
+ password_hash TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS owned_chats(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL REFERENCES accounts(id),
+ title TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS by_owner ON owned_chats(owner_id,id);
+CREATE TABLE IF NOT EXISTS owned_messages(
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ chat_id INTEGER NOT NULL REFERENCES owned_chats(id) ON DELETE CASCADE,
+ role TEXT NOT NULL, content TEXT NOT NULL, sources TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS owned_by_chat ON owned_messages(chat_id,id);
 """
 
 
@@ -24,40 +34,75 @@ def _run(sql: str, args: tuple = ()) -> tuple[list, int]:
         return cursor.fetchall(), cursor.lastrowid
 
 
-def create_chat(title: str) -> int:
-    return _run("INSERT INTO chats(title) VALUES(?)", (title[:60],))[1]
+def _digest(password, salt):
+    return hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), 600_000).hex()
 
 
-def list_chats(search: str = "") -> list:
+def provision_user(username: str, password: str) -> int:
+    """Operator CLI only; never called by the web UI."""
+    username = username.strip().casefold()
+    if not username or len(username) > 80 or not 12 <= len(password) <= 256:
+        raise ValueError("Use a username and a password of 12–256 characters.")
+    salt = secrets.token_hex(16)
+    return _run("INSERT INTO accounts(username,salt,password_hash) VALUES(?,?,?)",
+                (username, salt, _digest(password, salt)))[1]
+
+
+def authenticate(username: str, password: str) -> int | None:
+    if len(username) > 80 or len(password) > 256:
+        return None
+    rows = _run("SELECT id,salt,password_hash FROM accounts WHERE username=?",
+                (username.strip().casefold(),))[0]
+    owner, salt, digest = rows[0] if rows else (None, "00"*16, "00"*32)
+    valid = hmac.compare_digest(_digest(password, salt), digest)
+    return owner if valid else None
+
+
+def _owner(owner_id: int) -> int:
+    if type(owner_id) is not int or owner_id < 1:
+        raise PermissionError("Login required")
+    return owner_id
+
+
+def create_chat(owner_id: int, title: str) -> int:
+    return _run("INSERT INTO owned_chats(owner_id,title) VALUES(?,?)",
+                (_owner(owner_id), title[:60]))[1]
+
+
+def list_chats(owner_id: int, search: str = "") -> list:
     like = f"%{search}%"
-    return _run("SELECT id, title FROM chats WHERE title LIKE ? OR id IN "
-                "(SELECT chat_id FROM messages WHERE content LIKE ?) "
-                "ORDER BY id DESC LIMIT 50", (like, like))[0]
+    return _run("SELECT id,title FROM owned_chats WHERE owner_id=? AND "
+                "(title LIKE ? OR id IN (SELECT chat_id FROM owned_messages WHERE content LIKE ?)) "
+                "ORDER BY id DESC LIMIT 50", (_owner(owner_id), like, like))[0]
 
 
-def add_message(chat_id: int, role: str, content: str, sources=()) -> None:
-    _run("INSERT INTO messages(chat_id, role, content, sources) VALUES(?,?,?,?)",
-         (chat_id, role, content, json.dumps(list(sources))))
+def add_message(owner_id: int, chat_id: int, role: str, content: str, sources=()) -> None:
+    _run("INSERT INTO owned_messages(chat_id,role,content,sources) "
+         "SELECT id,?,?,? FROM owned_chats WHERE id=? AND owner_id=?",
+         (role, content, json.dumps(list(sources)), chat_id, _owner(owner_id)))
 
 
-def get_messages(chat_id: int, limit: int = 200) -> list[dict]:
-    rows = _run("SELECT role, content, sources FROM messages WHERE chat_id=? "
-                "ORDER BY id DESC LIMIT ?", (chat_id, limit))[0]
+def get_messages(owner_id: int, chat_id: int, limit: int = 200) -> list[dict]:
+    rows = _run("SELECT role,content,sources FROM owned_messages "
+                "WHERE chat_id IN (SELECT id FROM owned_chats WHERE id=? AND owner_id=?) "
+                "ORDER BY id DESC LIMIT ?", (chat_id, _owner(owner_id), limit))[0]
     return [{"role": r, "content": c, "sources": json.loads(s)}
-            for r, c, s in reversed(rows)]
+            for r,c,s in reversed(rows)]
 
 
-def rename_chat(chat_id: int, title: str) -> None:
-    _run("UPDATE chats SET title=? WHERE id=?", (title.strip()[:60], chat_id))
+def rename_chat(owner_id: int, chat_id: int, title: str) -> None:
+    _run("UPDATE owned_chats SET title=? WHERE id=? AND owner_id=?",
+         (title.strip()[:60], chat_id, _owner(owner_id)))
 
 
-def clear_chat(chat_id: int) -> None:
-    _run("DELETE FROM messages WHERE chat_id=?", (chat_id,))
+def clear_chat(owner_id: int, chat_id: int) -> None:
+    _run("DELETE FROM owned_messages WHERE chat_id IN "
+         "(SELECT id FROM owned_chats WHERE id=? AND owner_id=?)", (chat_id, _owner(owner_id)))
 
 
-def delete_chat(chat_id: int) -> None:
-    _run("DELETE FROM chats WHERE id=?", (chat_id,))
+def delete_chat(owner_id: int, chat_id: int) -> None:
+    _run("DELETE FROM owned_chats WHERE id=? AND owner_id=?", (chat_id, _owner(owner_id)))
 
 
-def delete_all() -> None:
-    _run("DELETE FROM chats")
+def delete_all(owner_id: int) -> None:
+    _run("DELETE FROM owned_chats WHERE owner_id=?", (_owner(owner_id),))

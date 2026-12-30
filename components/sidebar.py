@@ -4,15 +4,14 @@ import streamlit as st
 import config
 from core.models import friendly_error, list_ollama_models
 from database import db
-from security.validation import valid_url
+from security.provider_urls import approved_url
 
 
-@st.cache_data(ttl=30)
 def cached_models(url: str) -> list[str]:
     return list_ollama_models(url)
 
 
-def sidebar() -> dict:
+def sidebar(owner: int) -> dict:
     with st.sidebar:
         st.header("💬 GenAI Chat")
         if st.button("➕ New chat", width="stretch"):
@@ -21,15 +20,18 @@ def sidebar() -> dict:
         with st.expander("Model settings"):
             cfg["provider"] = st.selectbox("Provider", ["Ollama", "OpenAI-compatible"])
             if cfg["provider"] == "Ollama":
-                cfg["url"] = st.text_input("Ollama URL", config.get("OLLAMA_BASE_URL"))
+                cfg["url"] = config.get("OLLAMA_BASE_URL")
+                st.caption("Ollama URL is configured by the operator.")
                 try:
-                    models = cached_models(cfg["url"]) if valid_url(cfg["url"]) else []
+                    approved_url(cfg["url"], "Ollama")
+                    models = cached_models(cfg["url"])
                 except Exception as error:
                     models = []
                     st.error(friendly_error(error))
                 cfg["model"], cfg["key"] = st.selectbox("Model", models), ""
             else:
-                cfg["url"] = st.text_input("Base URL", config.get("OPENAI_BASE_URL"))
+                cfg["url"] = config.get("OPENAI_BASE_URL")
+                st.caption("Base URL is configured by the operator.")
                 cfg["model"] = st.text_input("Model name", config.get("OPENAI_MODEL"))
                 typed = st.text_input("API key (blank uses .env)", type="password")
                 # The saved key is only ever sent to the URL it was set up for.
@@ -46,7 +48,7 @@ def sidebar() -> dict:
             cfg["timeout"] = st.slider("Code timeout (seconds)", 5, 60, 15)
 
         term = st.text_input("Search history")
-        for chat_id, title in db.list_chats(term):
+        for chat_id, title in db.list_chats(owner, term):
             if st.button(title, key=f"chat{chat_id}", width="stretch"):
                 st.session_state.cid = chat_id
         cid = st.session_state.get("cid")
@@ -54,18 +56,18 @@ def sidebar() -> dict:
             with st.expander("Manage current chat"):
                 title = st.text_input("New title", key=f"title{cid}")
                 if st.button("Rename") and title.strip():
-                    db.rename_chat(cid, title)
+                    db.rename_chat(owner, cid, title)
                     st.rerun()
                 if st.button("Clear messages"):
-                    db.clear_chat(cid)
+                    db.clear_chat(owner, cid)
                 if st.button("Delete chat"):
-                    db.delete_chat(cid)
+                    db.delete_chat(owner, cid)
                     st.session_state.cid = None
                     st.rerun()
         with st.expander("Data"):
             st.caption("History is stored unencrypted on this computer.")
-            if st.checkbox("Yes, delete everything") and st.button("Delete all data"):
-                db.delete_all()
+            if st.checkbox("Yes, delete my chats") and st.button("Delete my chat data"):
+                db.delete_all(owner)
                 st.session_state.cid = None
                 st.rerun()
     return cfg
