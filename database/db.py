@@ -2,6 +2,8 @@
 import hashlib
 import hmac
 import json
+import os
+import time
 import secrets
 import sqlite3
 from contextlib import closing
@@ -22,16 +24,26 @@ CREATE TABLE IF NOT EXISTS owned_messages(
  chat_id INTEGER NOT NULL REFERENCES owned_chats(id) ON DELETE CASCADE,
  role TEXT NOT NULL, content TEXT NOT NULL, sources TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS owned_by_chat ON owned_messages(chat_id,id);
+CREATE TABLE IF NOT EXISTS chat_expiry(chat_id INTEGER PRIMARY KEY REFERENCES owned_chats(id) ON DELETE CASCADE, expires INTEGER NOT NULL);
 """
 
 
-def _run(sql: str, args: tuple = ()) -> tuple[list, int]:
+def _run(sql: str, args: tuple = (), expiry=None) -> tuple[list, int]:
     path = Path(config.get("GENAI_DB"))
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name == "posix":
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
     with closing(sqlite3.connect(path, timeout=10)) as db, db:
         db.executescript("PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;" + SCHEMA)
         cursor = db.execute(sql, args)
-        return cursor.fetchall(), cursor.lastrowid
+        result = cursor.fetchall(), cursor.lastrowid
+        if expiry is not None:
+            db.execute("INSERT INTO chat_expiry(chat_id,expires) VALUES(?,?)", (cursor.lastrowid, expiry))
+        return result
 
 
 def _digest(password, salt):
@@ -64,12 +76,23 @@ def _owner(owner_id: int) -> int:
     return owner_id
 
 
-def create_chat(owner_id: int, title: str) -> int:
+def create_chat(owner_id: int, title: str, retention_days: int = 0) -> int:
+    if retention_days not in (0, 7, 30, 90):
+        raise ValueError("Invalid retention")
+    expiry = int(time.time()) + retention_days * 86400 if retention_days else None
     return _run("INSERT INTO owned_chats(owner_id,title) VALUES(?,?)",
-                (_owner(owner_id), title[:60]))[1]
+                (_owner(owner_id), title[:60]), expiry=expiry)[1]
+
+
+def prune_expired(owner_id):
+    # Only newly created chats with explicitly opted-in retention have expiry rows.
+    _run("DELETE FROM owned_chats WHERE owner_id=? AND id IN "
+         "(SELECT chat_id FROM chat_expiry WHERE expires<=?)",
+         (_owner(owner_id), int(time.time())))
 
 
 def list_chats(owner_id: int, search: str = "") -> list:
+    prune_expired(owner_id)
     like = f"%{search}%"
     return _run("SELECT id,title FROM owned_chats WHERE owner_id=? AND "
                 "(title LIKE ? OR id IN (SELECT chat_id FROM owned_messages WHERE content LIKE ?)) "
@@ -83,6 +106,7 @@ def add_message(owner_id: int, chat_id: int, role: str, content: str, sources=()
 
 
 def get_messages(owner_id: int, chat_id: int, limit: int = 200) -> list[dict]:
+    prune_expired(owner_id)
     rows = _run("SELECT role,content,sources FROM owned_messages "
                 "WHERE chat_id IN (SELECT id FROM owned_chats WHERE id=? AND owner_id=?) "
                 "ORDER BY id DESC LIMIT ?", (chat_id, _owner(owner_id), limit))[0]
@@ -106,3 +130,8 @@ def delete_chat(owner_id: int, chat_id: int) -> None:
 
 def delete_all(owner_id: int) -> None:
     _run("DELETE FROM owned_chats WHERE owner_id=?", (_owner(owner_id),))
+
+
+def chat_exists(owner_id, chat_id):
+    prune_expired(owner_id)
+    return bool(_run("SELECT id FROM owned_chats WHERE owner_id=? AND id=?", (_owner(owner_id), chat_id))[0])
