@@ -84,21 +84,15 @@ def _owner(owner_id: int) -> int:
 
 def _history_cipher(conn, allow_init=False):
     """A persisted sentinel prevents accidental downgrade or wrong-key writes."""
-    flag = os.environ.get("GENAI_ENCRYPT_NEW_CHATS", "0")
-    if flag not in ("0", "1"):
-        raise HistoryLocked("Saved history encryption setting is invalid.")
-    enabled = flag == "1" or bool(os.environ.get("GENAI_HISTORY_KEY"))
+    # All saved history requires an operator key, even on a fresh database.
+    cipher = key_from_environment()
     check = conn.execute("SELECT value FROM history_key_check WHERE id=1").fetchone()
     if check:
-        cipher = key_from_environment()
         if open_sealed(cipher, check[0], CHECK) != "verified":
             raise HistoryLocked("Saved history encryption key is invalid.")
         return cipher, True
     if conn.execute("SELECT 1 FROM encrypted_chats LIMIT 1").fetchone():
         raise HistoryLocked("Saved history key verification record is missing.")
-    if not enabled:
-        return None, False
-    cipher = key_from_environment()
     if allow_init:
         conn.execute("INSERT INTO history_key_check(id,value) VALUES(1,?)",
                      (seal(cipher, "verified", CHECK),))
@@ -133,13 +127,12 @@ def create_chat(owner_id: int, title: str, retention_days: int = 0) -> int:
         raise ValueError("Invalid retention")
     with _connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        cipher, enabled = _history_cipher(conn, allow_init=True)
+        cipher, _ = _history_cipher(conn, allow_init=True)
         chat_id = conn.execute("INSERT INTO owned_chats(owner_id,title) VALUES(?,?)",
-                               (owner, "" if enabled else title[:60])).lastrowid
-        if enabled:
-            conn.execute("INSERT INTO encrypted_chats(chat_id) VALUES(?)", (chat_id,))
-            conn.execute("UPDATE owned_chats SET title=? WHERE id=?",
-                         (seal(cipher, title[:60], aad(owner, chat_id, "title")), chat_id))
+                               (owner, "")).lastrowid
+        conn.execute("INSERT INTO encrypted_chats(chat_id) VALUES(?)", (chat_id,))
+        conn.execute("UPDATE owned_chats SET title=? WHERE id=?",
+                     (seal(cipher, title[:60], aad(owner, chat_id, "title")), chat_id))
         if retention_days:
             conn.execute("INSERT INTO chat_expiry(chat_id,expires) VALUES(?,?)",
                          (chat_id, int(time.time()) + retention_days * 86400))
@@ -150,7 +143,7 @@ def prune_expired(owner_id):
     with _connection() as conn:
         _history_cipher(conn)  # Fail closed before deleting expired rows.
         conn.execute("DELETE FROM owned_chats WHERE owner_id=? AND id IN "
-                     "(SELECT chat_id FROM chat_expiry WHERE expires<=?)",
+                     "(SELECT chat_id FROM chat_expiry WHERE expires<=?) AND id IN (SELECT chat_id FROM encrypted_chats)",
                      (_owner(owner_id), int(time.time())))
 
 
@@ -189,18 +182,15 @@ def add_message(owner_id: int, chat_id: int, role: str, content: str, sources=()
         row = _chat_info(conn, owner, chat_id)
         if not row:
             return
-        encrypted = row[1]
+        if not row[1]:
+            raise HistoryLocked("Legacy plaintext chats are read-only; start a new encrypted chat.")
         data = json.dumps(list(sources))
-        if encrypted:
-            _decode(cipher, True, row[0], aad(owner,chat_id,"title"))
-            mid = conn.execute("INSERT INTO owned_messages(chat_id,role,content,sources) VALUES(?,?,?,?)",
-                               (chat_id, role, "", "")).lastrowid
-            conn.execute("UPDATE owned_messages SET content=?,sources=? WHERE id=?",
-                         (seal(cipher,content,aad(owner,chat_id,f"message:{mid}:{role}:content")),
-                          seal(cipher,data,aad(owner,chat_id,f"message:{mid}:{role}:sources")), mid))
-        else:
-            conn.execute("INSERT INTO owned_messages(chat_id,role,content,sources) VALUES(?,?,?,?)",
-                         (chat_id,role,content,data))
+        _decode(cipher, True, row[0], aad(owner,chat_id,"title"))
+        mid = conn.execute("INSERT INTO owned_messages(chat_id,role,content,sources) VALUES(?,?,?,?)",
+                           (chat_id, role, "", "")).lastrowid
+        conn.execute("UPDATE owned_messages SET content=?,sources=? WHERE id=?",
+                     (seal(cipher,content,aad(owner,chat_id,f"message:{mid}:{role}:content")),
+                      seal(cipher,data,aad(owner,chat_id,f"message:{mid}:{role}:sources")), mid))
 
 
 def get_messages(owner_id: int, chat_id: int, limit: int = 200) -> list[dict]:
@@ -227,32 +217,35 @@ def rename_chat(owner_id: int, chat_id: int, title: str) -> None:
         row = _chat_info(conn, owner, chat_id)
         if not row:
             return
-        if row[1]:
-            _decode(cipher, True, row[0], aad(owner,chat_id,"title"))
-            title = seal(cipher,title.strip()[:60],aad(owner,chat_id,"title"))
-        else:
-            title = title.strip()[:60]
+        if not row[1]:
+            raise HistoryLocked("Legacy plaintext chats are read-only; start a new encrypted chat.")
+        _decode(cipher, True, row[0], aad(owner,chat_id,"title"))
+        title = seal(cipher,title.strip()[:60],aad(owner,chat_id,"title"))
         conn.execute("UPDATE owned_chats SET title=? WHERE id=? AND owner_id=?", (title,chat_id,owner))
 
 
-def _history_write(sql, params):
+def _history_write(sql, params, owner=None, chat_id=None):
     with _connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
         _history_cipher(conn)
+        if chat_id is not None:
+            row = _chat_info(conn, owner, chat_id)
+            if row and not row[1]:
+                raise HistoryLocked("Legacy plaintext chats are read-only; migration needs separate approval.")
         conn.execute(sql, params)
 
 
 def clear_chat(owner_id: int, chat_id: int) -> None:
     _history_write("DELETE FROM owned_messages WHERE chat_id IN "
-                   "(SELECT id FROM owned_chats WHERE id=? AND owner_id=?)", (chat_id, _owner(owner_id)))
+                   "(SELECT id FROM owned_chats WHERE id=? AND owner_id=?)", (chat_id, _owner(owner_id)), owner_id, chat_id)
 
 
 def delete_chat(owner_id: int, chat_id: int) -> None:
-    _history_write("DELETE FROM owned_chats WHERE id=? AND owner_id=?", (chat_id, _owner(owner_id)))
+    _history_write("DELETE FROM owned_chats WHERE id=? AND owner_id=?", (chat_id, _owner(owner_id)), owner_id, chat_id)
 
 
 def delete_all(owner_id: int) -> None:
-    _history_write("DELETE FROM owned_chats WHERE owner_id=?", (_owner(owner_id),))
+    _history_write("DELETE FROM owned_chats WHERE owner_id=? AND id IN (SELECT chat_id FROM encrypted_chats)", (_owner(owner_id),))
 
 
 def chat_exists(owner_id, chat_id):
