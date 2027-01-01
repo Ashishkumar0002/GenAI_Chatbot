@@ -59,8 +59,8 @@ def sidebar(owner: int) -> dict:
         if ephemeral:
             st.caption("Temporary messages stay in this session only; providers still receive prompts.")
             return cfg
-        encrypted_new = db.history_status()
-        st.caption("New saved chats are encrypted." if encrypted_new else "New saved chats are plaintext; ask the operator to enable encryption.")
+        db.history_status()  # No saved-history UI without a valid key.
+        st.caption("All new saved chats are encrypted.")
         term = st.text_input("Search history")
         for chat_id, title in db.list_chats(owner, term):
             if st.button(title, key=f"chat{chat_id}", width="stretch"):
@@ -69,7 +69,7 @@ def sidebar(owner: int) -> dict:
         if cid and not db.chat_exists(owner, cid):
             # Expired or deleted active chat: never append to a vanished row.
             st.session_state.cid = cid = None
-        if cid:
+        if cid and db.chat_is_encrypted(owner, cid):
             with st.expander("Manage current chat"):
                 title = st.text_input("New title", key=f"title{cid}")
                 if st.button("Rename") and title.strip():
@@ -82,8 +82,8 @@ def sidebar(owner: int) -> dict:
                     st.session_state.cid = None
                     st.rerun()
         with st.expander("Data"):
-            st.caption("Existing plaintext chats remain plaintext. " + ("Current chat: encrypted." if cid and db.chat_is_encrypted(owner, cid) else "Current saved chat is plaintext." if cid else "No current saved chat."))
-            if st.checkbox("Yes, delete my chats") and st.button("Delete my chat data"):
+            st.caption("Existing plaintext chats are read-only pending migration. " + ("Current chat: encrypted." if cid and db.chat_is_encrypted(owner, cid) else "Current saved chat is read-only plaintext." if cid else "No current saved chat."))
+            if st.checkbox("Yes, delete my encrypted chats") and st.button("Delete my encrypted chat data"):
                 db.delete_all(owner)
                 st.session_state.cid = None
                 st.rerun()
