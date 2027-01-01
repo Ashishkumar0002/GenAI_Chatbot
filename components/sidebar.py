@@ -59,6 +59,8 @@ def sidebar(owner: int) -> dict:
         if ephemeral:
             st.caption("Temporary messages stay in this session only; providers still receive prompts.")
             return cfg
+        encrypted_new = db.history_status()
+        st.caption("New saved chats are encrypted." if encrypted_new else "New saved chats are plaintext; ask the operator to enable encryption.")
         term = st.text_input("Search history")
         for chat_id, title in db.list_chats(owner, term):
             if st.button(title, key=f"chat{chat_id}", width="stretch"):
@@ -80,7 +82,7 @@ def sidebar(owner: int) -> dict:
                     st.session_state.cid = None
                     st.rerun()
         with st.expander("Data"):
-            st.caption("History is stored unencrypted on this computer.")
+            st.caption("Existing plaintext chats remain plaintext. " + ("Current chat: encrypted." if cid and db.chat_is_encrypted(owner, cid) else "Current saved chat is plaintext." if cid else "No current saved chat."))
             if st.checkbox("Yes, delete my chats") and st.button("Delete my chat data"):
                 db.delete_all(owner)
                 st.session_state.cid = None
