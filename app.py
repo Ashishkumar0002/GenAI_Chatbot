@@ -7,6 +7,7 @@ import streamlit as st
 from components.sidebar import sidebar
 from core.models import friendly_error, stream_chat
 from database import db
+from security.chat_crypto import HistoryLocked
 from security.validation import clean_message, safe_markdown
 from services.chat_service import build_messages
 from services.code_executor import run_code
@@ -41,6 +42,9 @@ def chat_page(cfg: dict, owner: int) -> None:
     history = st.session_state.get("ephemeral_messages", []) if ephemeral else (db.get_messages(owner, cid) if cid else [])
     for message in history:
         show(message)
+    if cid and not ephemeral and not db.chat_is_encrypted(owner, cid):
+        st.warning("This legacy plaintext chat is read-only. Start a new encrypted chat.")
+        return
     typed = st.chat_input("Send a message")
     if not history:
         st.title("GenAI Chat")
@@ -126,6 +130,8 @@ def main() -> None:
             chat_page(cfg, owner)
         else:
             code_page(cfg["timeout"])
+    except HistoryLocked as error:
+        st.error(str(error))
     except Exception as error:
         logging.error("Unexpected: %s", type(error).__name__)
         st.error("Something went wrong. Check the database folder and restart.")

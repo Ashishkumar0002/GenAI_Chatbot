@@ -16,6 +16,7 @@ from services import code_executor
 @pytest.fixture
 def url(monkeypatch,tmp_path):
     monkeypatch.setenv("GENAI_DB", str(tmp_path / "t.db"))
+    monkeypatch.setenv("GENAI_HISTORY_KEY", "YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE=")
     monkeypatch.setenv("GENAI_MODE", "local")
     monkeypatch.setenv("OLLAMA_BASE_URL", "http://localhost:11434")
     monkeypatch.setenv("OPENAI_BASE_URL", "https://example.com/v1")
@@ -205,3 +206,51 @@ def test_sandbox_rejects_oversized_raw_and_image():
     huge=io.BytesIO()
     Image.new("RGB",(4097,1)).save(huge,format="PNG")
     assert not code_executor.validate_result(json.dumps({"ok":True,"output":"","images":[base64.b64encode(huge.getvalue()).decode()]}))["ok"]
+
+
+def test_encrypted_ui_and_locked_temporary_mode(url,monkeypatch):
+    import base64
+    key=base64.urlsafe_b64encode(b"z"*32).decode()
+    monkeypatch.setenv("GENAI_ENCRYPT_NEW_CHATS","1")
+    monkeypatch.setenv("GENAI_HISTORY_KEY",key)
+    owner=db.provision_user("alice","local test password")
+    app=AppTest.from_file(str(Path(__file__).resolve().parents[1]/"app.py"),default_timeout=20).run()
+    app.text_input[0].set_value("alice")
+    app.text_input[1].set_value("local test password")
+    app.button[0].click().run()
+    app.chat_input[0].set_value("encrypted dummy").run()
+    assert not app.exception
+    cid=db.list_chats(owner)[0][0]
+    assert db.chat_is_encrypted(owner,cid)
+    assert db.get_messages(owner,cid)[0]["content"]=="encrypted dummy"
+    monkeypatch.delenv("GENAI_HISTORY_KEY")
+    app.run()
+    assert not app.exception
+    assert not app.chat_input
+    assert any("locked" in error.value.lower() for error in app.error)
+    next(i for i in app.checkbox if "Temporary chat" in i.label).check().run()
+    app.chat_input[0].set_value("temporary dummy").run()
+    assert not app.exception
+    monkeypatch.setenv("GENAI_HISTORY_KEY",key)
+    assert db.list_chats(owner)==[(cid,"encrypted dummy")]
+
+
+def test_fresh_ui_without_key_can_only_use_temporary_chat(url,monkeypatch):
+    import os,sqlite3
+    from contextlib import closing
+    owner=db.provision_user("alice","local test password")
+    monkeypatch.delenv("GENAI_HISTORY_KEY",raising=False)
+    app=AppTest.from_file(str(Path(__file__).resolve().parents[1]/"app.py"),default_timeout=20).run()
+    app.text_input[0].set_value("alice")
+    app.text_input[1].set_value("local test password")
+    app.button[0].click().run()
+    assert not app.exception
+    assert not app.chat_input
+    assert any("locked" in error.value.lower() for error in app.error)
+    next(i for i in app.checkbox if "Temporary chat" in i.label).check().run()
+    app.chat_input[0].set_value("temporary only").run()
+    assert not app.exception
+    assert len(app.session_state["ephemeral_messages"])==2
+    with closing(sqlite3.connect(os.environ["GENAI_DB"])) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM owned_chats").fetchone()==(0,)
+        assert conn.execute("SELECT COUNT(*) FROM owned_messages").fetchone()==(0,)
