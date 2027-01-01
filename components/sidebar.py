@@ -16,6 +16,7 @@ def sidebar(owner: int) -> dict:
         st.header("💬 GenAI Chat")
         if st.button("➕ New chat", width="stretch"):
             st.session_state.cid = None
+            st.session_state.ephemeral_messages = []
         cfg = {"mode": st.radio("Mode", ["Chat", "Code Interpreter"])}
         with st.expander("Model settings"):
             cfg["provider"] = st.selectbox("Provider", ["Ollama", "OpenAI-compatible"])
@@ -39,7 +40,8 @@ def sidebar(owner: int) -> dict:
                 cfg["key"] = typed or (config.get("OPENAI_API_KEY") if same else "")
                 st.caption("Your prompts are sent to this provider.")
             cfg["temperature"] = st.slider("Temperature", 0.0, 2.0, 0.7)
-            cfg["max_tokens"] = st.number_input("Max tokens", 64, 32000, 2048)
+            cfg["context_tokens"] = st.number_input("Model context size", 1024, 131072, 8192)
+            cfg["max_tokens"] = st.number_input("Max tokens", 64, min(32000, cfg["context_tokens"] // 2), min(2048, cfg["context_tokens"] // 2))
         cfg["search"] = st.toggle("Web search")
         with st.expander("Search and code settings"):
             typed = st.text_input("Tavily key (blank uses .env)", type="password")
@@ -47,11 +49,24 @@ def sidebar(owner: int) -> dict:
             cfg["results"] = st.slider("Search results", 1, 10, 5)
             cfg["timeout"] = st.slider("Code timeout (seconds)", 5, 60, 15)
 
+        ephemeral = st.checkbox("Temporary chat (do not save history)")
+        if ephemeral != st.session_state.get("ephemeral_mode", False):
+            st.session_state.cid = None
+            st.session_state.ephemeral_messages = []
+            st.session_state.ephemeral_mode = ephemeral
+        cfg["ephemeral"] = ephemeral
+        cfg["retention_days"] = st.selectbox("New saved chat retention (days; 0 = keep)", [0, 7, 30, 90])
+        if ephemeral:
+            st.caption("Temporary messages stay in this session only; providers still receive prompts.")
+            return cfg
         term = st.text_input("Search history")
         for chat_id, title in db.list_chats(owner, term):
             if st.button(title, key=f"chat{chat_id}", width="stretch"):
                 st.session_state.cid = chat_id
         cid = st.session_state.get("cid")
+        if cid and not db.chat_exists(owner, cid):
+            # Expired or deleted active chat: never append to a vanished row.
+            st.session_state.cid = cid = None
         if cid:
             with st.expander("Manage current chat"):
                 title = st.text_input("New title", key=f"title{cid}")
