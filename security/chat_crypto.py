@@ -14,7 +14,11 @@ class HistoryLocked(ValueError):
 
 
 def key_from_environment():
-    value = os.environ.get("GENAI_HISTORY_KEY")
+    return cipher_from_key(os.environ.get("GENAI_HISTORY_KEY"))
+
+
+def cipher_from_key(value):
+    """Validate a privately supplied key without reading environment files."""
     if not value:
         raise HistoryLocked("Saved history is locked. Ask the operator to configure its encryption key.")
     try:
