@@ -37,7 +37,8 @@ def code_page(timeout: int) -> None:
 
 def chat_page(cfg: dict, owner: int) -> None:
     cid = st.session_state.get("cid")
-    history = db.get_messages(owner, cid) if cid else []
+    ephemeral = cfg["ephemeral"]
+    history = st.session_state.get("ephemeral_messages", []) if ephemeral else (db.get_messages(owner, cid) if cid else [])
     for message in history:
         show(message)
     typed = st.chat_input("Send a message")
@@ -57,9 +58,13 @@ def chat_page(cfg: dict, owner: int) -> None:
     if not cfg["model"]:
         st.warning("Choose a model in Model settings first.")
         return
-    if not cid:
-        cid = st.session_state.cid = db.create_chat(owner, prompt)
-    db.add_message(owner, cid, "user", prompt)
+    user_message = {"role": "user", "content": prompt, "sources": []}
+    if ephemeral:
+        st.session_state.ephemeral_messages = (history + [user_message])[-200:]
+    else:
+        if not cid:
+            cid = st.session_state.cid = db.create_chat(owner, prompt, cfg["retention_days"])
+        db.add_message(owner, cid, "user", prompt)
     show({"role": "user", "content": prompt, "sources": []})
 
     sources = []
@@ -75,7 +80,7 @@ def chat_page(cfg: dict, owner: int) -> None:
     with st.chat_message("assistant"):
         box = st.empty()
         try:
-            messages = build_messages(db.get_messages(owner, cid, 20), sources)
+            messages = build_messages(st.session_state.ephemeral_messages if ephemeral else db.get_messages(owner, cid), sources, cfg["context_tokens"], cfg["max_tokens"])
             with st.spinner("Generating..."):
                 for piece in stream_chat(cfg, messages):
                     text += piece
@@ -83,11 +88,14 @@ def chat_page(cfg: dict, owner: int) -> None:
         except Exception as error:
             logging.warning("Model failed: %s", type(error).__name__)
             failed = True
-            st.error(friendly_error(error))
+            st.error(str(error) if isinstance(error, ValueError) and str(error).startswith("Request exceeds context budget") else friendly_error(error))
         finally:
             # Also keeps a partial answer if you press Stop.
             if text:
-                db.add_message(owner, cid, "assistant", text, sources)
+                if ephemeral:
+                    st.session_state.ephemeral_messages = (st.session_state.ephemeral_messages + [{"role":"assistant", "content":text, "sources":sources}])[-200:]
+                else:
+                    db.add_message(owner, cid, "assistant", text, sources)
     if not failed:
         st.rerun()
 
