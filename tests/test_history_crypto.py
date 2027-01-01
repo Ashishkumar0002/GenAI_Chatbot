@@ -17,9 +17,10 @@ def encrypted(monkeypatch,tmp_path):
     monkeypatch.delenv("GENAI_HISTORY_KEY",raising=False)
     alice=db.provision_user("alice","dummy password 123")
     bob=db.provision_user("bob","dummy password 123")
-    old=db.create_chat(alice,"legacy title")
-    db.add_message(alice,old,"user","legacy message")
-    monkeypatch.setenv("GENAI_ENCRYPT_NEW_CHATS","1")
+    # Seed old-format records directly in this disposable fixture (never via app writes).
+    with closing(sqlite3.connect(path)) as conn, conn:
+        old=conn.execute("INSERT INTO owned_chats(owner_id,title) VALUES(?,?)", (alice,"legacy title")).lastrowid
+        conn.execute("INSERT INTO owned_messages(chat_id,role,content,sources) VALUES(?,?,?,?)", (old,"user","legacy message","[]"))
     key=base64.urlsafe_b64encode(b"a"*32).decode()
     monkeypatch.setenv("GENAI_HISTORY_KEY",key)
     return path,alice,bob,old,key
@@ -112,3 +113,25 @@ def test_synthetic_copy_migration_rehearsal(encrypted,monkeypatch,tmp_path):
     assert b"legacy message" not in target.read_bytes()
     assert b"legacy title" not in target.read_bytes()
     assert path.read_bytes()==before
+
+
+def test_no_key_fresh_database_and_legacy_read_only(encrypted,monkeypatch):
+    path,a,b,old,key=encrypted
+    monkeypatch.delenv("GENAI_HISTORY_KEY",raising=False)
+    assert db.authenticate("alice","dummy password 123")==a
+    for action in (lambda:db.create_chat(a,"not saved"),lambda:db.list_chats(a),
+                   lambda:db.get_messages(a,old),lambda:db.add_message(a,old,"user","no save")):
+        with pytest.raises(HistoryLocked):
+            action()
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM owned_chats").fetchone()==(1,)
+        assert conn.execute("SELECT COUNT(*) FROM owned_messages").fetchone()==(1,)
+    monkeypatch.setenv("GENAI_HISTORY_KEY",key)
+    for action in (lambda:db.add_message(a,old,"user","no save"),lambda:db.rename_chat(a,old,"no rename"),
+                   lambda:db.clear_chat(a,old),lambda:db.delete_chat(a,old)):
+        with pytest.raises(HistoryLocked):
+            action()
+    db.create_chat(a,"new encrypted")
+    db.delete_all(a)
+    assert db.get_messages(a,old)[0]["content"]=="legacy message"
+    assert db.list_chats(a)==[(old,"legacy title")]
