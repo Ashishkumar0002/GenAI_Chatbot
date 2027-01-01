@@ -72,7 +72,7 @@ def test_timeout(monkeypatch):
 
 
 def test_runner_reports_errors():
-    done = subprocess.run([sys.executable, "sandbox/runner.py"], input="1/0",
+    done = subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / "sandbox/runner.py")], input="1/0",
                           capture_output=True, text=True, check=True)
     assert "ZeroDivisionError" in json.loads(done.stdout)["output"]
 
@@ -118,3 +118,90 @@ def test_blocked_model_entry_points(url, monkeypatch):
     with pytest.raises(ValueError):
         list(stream_chat(cfg, []))
     assert not calls
+
+
+def test_ephemeral_never_persists(url):
+    owner=db.provision_user("alice","local test password")
+    app=AppTest.from_file(str(Path(__file__).resolve().parents[1]/"app.py"),default_timeout=20).run()
+    app.text_input[0].set_value("alice")
+    app.text_input[1].set_value("local test password")
+    app.button[0].click().run()
+    next(i for i in app.checkbox if "Temporary chat" in i.label).check().run()
+    app.chat_input[0].set_value("private dummy").run()
+    assert not app.exception
+    assert db.list_chats(owner)==[]
+    assert len(app.session_state["ephemeral_messages"])==2
+    next(i for i in app.button if i.label=="Sign out").click().run()
+    assert "ephemeral_messages" not in app.session_state
+
+
+def test_retention_only_opted_in(url, monkeypatch):
+    import os, stat
+    from unittest.mock import patch
+    a=db.provision_user("alice","local test password")
+    b=db.provision_user("bob","local test password")
+    old=db.create_chat(a,"old")
+    exp=db.create_chat(a,"expires",7)
+    other=db.create_chat(b,"other")
+    with patch.object(db.time,"time",return_value=10**12):
+        assert db.list_chats(a)==[(old,"old")]
+        assert not db.chat_exists(a,exp)
+        assert db.list_chats(b)==[(other,"other")]
+    if os.name=="posix":
+        assert stat.S_IMODE(os.stat(os.environ["GENAI_DB"]).st_mode)==0o600
+
+
+def test_bad_request_never_retries_without_cap(url,monkeypatch):
+    requests=[]
+    def fake(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(400,json={"error":{"message":"unsupported","type":"invalid_request_error"}})
+    monkeypatch.setattr(pu.httpx,"HTTPTransport",lambda **kw:httpx.MockTransport(fake))
+    cfg={"model":"m","provider":"OpenAI-compatible","key":"dummy","temperature":0.5,"max_tokens":64,"url":"https://example.com/v1"}
+    with pytest.raises(Exception):
+        list(stream_chat(cfg,[]))
+    assert len(requests)==1
+    assert requests[0]["max_tokens"]==64
+
+
+def test_budget_reserved_and_current_preserved():
+    from services.chat_service import build_messages,cost
+    history=[{"role":"user","content":"x"*2000},{"role":"assistant","content":"y"*2000},{"role":"user","content":"current"}]
+    out=build_messages(history,[{"content":"Z"*2000}],1024,128)
+    assert out[-1]["content"]=="current"
+    assert sum(cost(x) for x in out)+128+64<=1024
+    with pytest.raises(ValueError):
+        build_messages([{"role":"user","content":"x"*2000}],[],1024,128)
+
+
+def test_sandbox_schema_and_images():
+    import base64,io
+    from PIL import Image
+    for data in (b"null",b"[]",b'{"ok":1,"output":"","images":[]}',b'{"ok":true,"output":1,"images":[]}',b'{"ok":true,"output":"","images":["bad"]}'):
+        assert not code_executor.validate_result(data)["ok"]
+    good=io.BytesIO()
+    Image.new("RGB",(4,4)).save(good,format="PNG")
+    encoded=base64.b64encode(good.getvalue()).decode()
+    assert code_executor.validate_result(json.dumps({"ok":True,"output":"ok","images":[encoded]}))["ok"]
+    assert not code_executor.validate_result(json.dumps({"ok":True,"output":"ok","images":[encoded]*5}))["ok"]
+
+
+def test_global_busy_cap(monkeypatch):
+    assert code_executor.SLOTS.acquire(False)
+    assert code_executor.SLOTS.acquire(False)
+    try:
+        monkeypatch.setattr(code_executor.shutil,"which",lambda _: pytest.fail("must not launch"))
+        assert "busy" in code_executor.run_code("print(1)")["output"]
+    finally:
+        code_executor.SLOTS.release()
+        code_executor.SLOTS.release()
+
+
+def test_sandbox_rejects_oversized_raw_and_image():
+    import base64,io
+    from PIL import Image
+    assert not code_executor.validate_result(b"x"*(code_executor.LIMIT+1))["ok"]
+    assert not code_executor.validate_result(json.dumps({"ok":True,"output":"","images":["A"*1_400_000]}))["ok"]
+    huge=io.BytesIO()
+    Image.new("RGB",(4097,1)).save(huge,format="PNG")
+    assert not code_executor.validate_result(json.dumps({"ok":True,"output":"","images":[base64.b64encode(huge.getvalue()).decode()]}))["ok"]

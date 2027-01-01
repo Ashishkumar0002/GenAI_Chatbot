@@ -21,7 +21,7 @@ def stream_chat(cfg: dict, messages: list[dict]) -> Iterator[str]:
     if cfg["provider"] == "Ollama":
         body = {"model": cfg["model"], "messages": messages, "stream": True,
                 "options": {"temperature": cfg["temperature"],
-                            "num_predict": cfg["max_tokens"]}}
+                            "num_predict": cfg["max_tokens"], "num_ctx": cfg.get("context_tokens", 8192)}}
         url = f"{base}/api/chat"
         # Ollama streams one JSON object per line.
         with provider_client(base, "Ollama", 120) as http, http.stream("POST", url, json=body) as reply:
@@ -37,12 +37,9 @@ def stream_chat(cfg: dict, messages: list[dict]) -> Iterator[str]:
         client = openai.OpenAI(base_url=base, api_key=cfg["key"] or "none",
                                timeout=60, max_retries=1, http_client=http)
         args = {"model": cfg["model"], "messages": messages, "stream": True}
-        try:
-            stream = client.chat.completions.create(
-                **args, temperature=cfg["temperature"], max_tokens=cfg["max_tokens"])
-        except openai.BadRequestError:
-            # Some models reject these settings, so retry with provider defaults.
-            stream = client.chat.completions.create(**args)
+        # Never retry a rejected request without the configured output cap.
+        stream = client.chat.completions.create(
+            **args, temperature=cfg["temperature"], max_tokens=cfg["max_tokens"])
         for chunk in stream:
             if chunk.choices:
                 yield chunk.choices[0].delta.content or ""
@@ -53,7 +50,7 @@ def friendly_error(error: Exception) -> str:
     if isinstance(error, ValueError):
         return "Provider URL is not allowed or returned a redirect."
     status = getattr(getattr(error, "response", None), "status_code", None)
-    known = {401: "Invalid API key.", 403: "Access denied. Check your API key.",
+    known = {400: "Provider rejected the request or token limit. Choose a compatible model or lower the limit.", 401: "Invalid API key.", 403: "Access denied. Check your API key.",
              404: "Model or API URL not found.",
              429: "Rate limit or quota exceeded. Try again later."}
     if status in known:
