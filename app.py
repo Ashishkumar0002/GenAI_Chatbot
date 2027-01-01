@@ -42,6 +42,9 @@ def chat_page(cfg: dict, owner: int) -> None:
     history = st.session_state.get("ephemeral_messages", []) if ephemeral else (db.get_messages(owner, cid) if cid else [])
     for message in history:
         show(message)
+    if cid and not ephemeral and not db.chat_is_encrypted(owner, cid):
+        st.warning("This legacy plaintext chat is read-only. Start a new encrypted chat.")
+        return
     typed = st.chat_input("Send a message")
     if not history:
         st.title("GenAI Chat")
